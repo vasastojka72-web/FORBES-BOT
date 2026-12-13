@@ -198,6 +198,7 @@ function upsertCentralMember(db,input={}){
   const discordUserId=normalizeDiscordUserId(input.discordUserId||input.discord_user_id||input.discordId||input.userId);
   const gameId=normalizeGameId(input.gameId||input.game_id||input.staticId||input.playerId);
   const gameNickname=normalizeMemberNickname(input.gameNickname||input.game_nickname||input.nickname||input.nick||input.username);
+  const authoritativeDiscord=input.authoritativeDiscord===true||input.source==="discord";
   const requestedMemberId=String(input.memberId||input.member_id||"").trim();
   const explicitMember=requestedMemberId?findCentralMember(db,{memberId:requestedMemberId}):null;
   const discordMember=discordUserId?findCentralMember(db,{discordUserId}):null;
@@ -214,8 +215,17 @@ function upsertCentralMember(db,input={}){
   const discordOwner=discordUserId?members.find(x=>x!==member&&normalizeDiscordUserId(x.discordUserId||x.discord_user_id)===discordUserId):null;
   const gameOwner=gameId?members.find(x=>x!==member&&normalizeGameId(x.gameId||x.game_id)===gameId):null;
   if(discordUserId&&!discordOwner)member.discordUserId=discordUserId;
-  if(gameId&&!gameOwner)member.gameId=gameId;
-  if(gameNickname)member.gameNickname=gameNickname;
+  if(authoritativeDiscord&&discordUserId){
+    // The current guild profile is the source of truth. Old applications and
+    // reports must never keep a renamed Discord member under an obsolete nick.
+    if(gameOwner&&gameOwner!==member)delete gameOwner.gameId;
+    if(gameId)member.gameId=gameId;
+    else delete member.gameId;
+    if(gameNickname)member.gameNickname=gameNickname;
+  }else{
+    if(gameId&&!gameOwner)member.gameId=gameId;
+    if(gameNickname&&!member.gameNickname)member.gameNickname=gameNickname;
+  }
   if(Array.isArray(input.roles))member.roles=input.roles;
   if(input.avatar)member.avatar=String(input.avatar);
   if(input.role)member.role=String(input.role);
@@ -1108,12 +1118,17 @@ function parseForbesStaticNickFinal(raw){
   let nick = raw;
   let staticId = "";
   const parts = raw.split("|").map(x=>x.trim()).filter(Boolean);
-  const numeric = parts.find(x=>/^\d{1,10}$/.test(x));
+  const numericIndex = parts.findIndex(x=>/^\d{1,10}$/.test(x));
+  const numeric = numericIndex>=0?parts[numericIndex]:"";
   if(numeric) staticId = numeric;
-  const possibleNick = parts.find(x=>!/^\d{1,10}$/.test(x) && !/^(cpt|farm|фарм|учасник|боєць|капер|каптер)$/i.test(x));
+  // Prefer the segment immediately before the numeric game ID. This supports
+  // prefixes/suffixes such as "BOSS | Illuzia Forbes | 23852" without treating
+  // the rank prefix as the player's name.
+  const beforeId=numericIndex>0?parts[numericIndex-1]:"";
+  const possibleNick = beforeId || parts.find(x=>!/^\d{1,10}$/.test(x) && !/^(cpt|farm|фарм|учасник|боєць|капер|каптер)$/i.test(x));
   if(possibleNick) nick = possibleNick;
   const m = raw.match(/^(.+?)\s*(?:#|\||\[|\()\s*(\d{1,10})\s*(?:\]|\))?$/);
-  if(m){ nick = m[1].trim(); staticId = m[2].trim(); }
+  if(m&&parts.length<=2){ nick = m[1].trim(); staticId = m[2].trim(); }
   return {nick:nick.replace(/\s+/g," ").trim(), staticId};
 }
 function cleanForbesRolesFinal(member){
@@ -1159,6 +1174,8 @@ async function fetchPublicMembersFromDiscord(){
           staticId: parsed.staticId,
           playerId: parsed.staticId,
           id: parsed.staticId,
+          source: "discord",
+          authoritativeDiscord: true,
           role: roles[0]?.name || "Учасник",
           highestRole: roles[0] || null,
           highestRoleName: roles[0]?.name || "Учасник",
@@ -5263,7 +5280,14 @@ app.get("/api/members-autofill", async (req,res)=>{
         const gameId=normalizeGameId(application.staticId||application.playerId||application.gameId);
         const nickname=normalizeMemberNickname(application.nickname||application.nick);
         if(!discordId||!activeDiscordIds.has(discordId)||!gameId||!nickname)continue;
-        const central=upsertCentralMember(db,{discordUserId:discordId,gameId,nickname});
+        const existing=findCentralMember(db,{discordUserId:discordId});
+        // Applications are only a legacy fallback. Never overwrite the live
+        // nickname or Game ID obtained from the Discord guild member above.
+        const central=upsertCentralMember(db,{
+          discordUserId:discordId,
+          gameId:existing?.gameId?"":gameId,
+          nickname:existing?.gameNickname?"":nickname
+        });
         if(!application.memberId)application.memberId=central.memberId;
         const dto=publicCentralMember(central);
         map.set("member:"+dto.memberId,dto);

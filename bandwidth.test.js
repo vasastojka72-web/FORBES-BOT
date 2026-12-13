@@ -34,3 +34,14 @@ test("Discord failures have retry cap and backoff",()=>{
 test("manual queue retry resets automatic retry state",()=>{
   assert.match(indexSource,/item\.status="failed"; item\.attempts=0; item\.nextAttemptAt=""/);
 });
+
+test("live Discord profile wins over stale application identity",()=>{
+  assert.match(indexSource,/authoritativeDiscord=input\.authoritativeDiscord===true\|\|input\.source==="discord"/);
+  assert.match(indexSource,/if\(authoritativeDiscord&&discordUserId\)/);
+  assert.match(indexSource,/nickname:existing\?\.gameNickname\?"":nickname/);
+});
+
+test("Discord nickname parser supports rank prefixes before the real name",()=>{
+  assert.match(indexSource,/const beforeId=numericIndex>0\?parts\[numericIndex-1\]:""/);
+  assert.match(indexSource,/if\(m&&parts\.length<=2\)/);
+});

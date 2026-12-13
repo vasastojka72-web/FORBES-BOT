@@ -8,7 +8,7 @@ import cors from "cors";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, EmbedBuilder, AttachmentBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, REST, Routes, SlashCommandBuilder } from "discord.js";
 import { CONFIG } from "./config.js";
-import {readDb, writeDb, writeDbAsync, id, initDb, getDbInfo} from "./storage.js";
+import {readDb, writeDb, writeDbAsync, id, initDb, getDbInfo, getStorageNetworkMetrics} from "./storage.js";
 import {ensureMediaSystem, uploadBase64Media, deleteMedia, getMediaPublicUrl, MEDIA_PATHS, mediaConfigured, downloadMedia} from "./media-storage.js";
 import { createDanceSyncManager } from "./dance-sync.js";
 
@@ -203,10 +203,14 @@ function upsertCentralMember(db,input={}){
   const discordMember=discordUserId?findCentralMember(db,{discordUserId}):null;
   const gameMember=gameId?findCentralMember(db,{gameId}):null;
   let member=explicitMember||discordMember||(!discordUserId||!gameMember?.discordUserId?gameMember:null);
+  let created=false;
   if(!member){
     member={memberId:`member_${crypto.randomUUID()}`,createdAt:new Date().toISOString()};
     members.push(member);
+    created=true;
   }
+  const before={...member};
+  delete before.updatedAt;
   const discordOwner=discordUserId?members.find(x=>x!==member&&normalizeDiscordUserId(x.discordUserId||x.discord_user_id)===discordUserId):null;
   const gameOwner=gameId?members.find(x=>x!==member&&normalizeGameId(x.gameId||x.game_id)===gameId):null;
   if(discordUserId&&!discordOwner)member.discordUserId=discordUserId;
@@ -221,8 +225,10 @@ function upsertCentralMember(db,input={}){
   if(input.presence)member.presence=String(input.presence);
   if(typeof input.online==="boolean")member.online=input.online;
   if(typeof input.isOnline==="boolean")member.isOnline=input.isOnline;
-  member.updatedAt=new Date().toISOString();
   member.active=input.active!==false;
+  const after={...member};
+  delete after.updatedAt;
+  if(created||JSON.stringify(before)!==JSON.stringify(after))member.updatedAt=new Date().toISOString();
   return member;
 }
 function publicCentralMember(member={}){
@@ -1119,7 +1125,7 @@ function cleanForbesRolesFinal(member){
   }catch(e){ return []; }
 }
 
-async function getPublicMembersFromDiscord(){
+async function fetchPublicMembersFromDiscord(){
   try{
     const guildId = CONFIG.guildId || process.env.GUILD_ID || process.env.DISCORD_GUILD_ID || CONFIG.serverId;
     const guild = guildId ? await client.guilds.fetch(guildId).catch(()=>null) : client.guilds.cache.first();
@@ -1168,6 +1174,23 @@ async function getPublicMembersFromDiscord(){
     console.error("getPublicMembersFromDiscord failed", e);
     return [];
   }
+}
+
+const PUBLIC_ROSTER_CACHE_MS=Math.min(Math.max(Number(process.env.FORBES_ROSTER_CACHE_SECONDS||60),15),300)*1000;
+let publicRosterCache={value:[],expiresAt:0,inFlight:null};
+async function getPublicMembersFromDiscord({fresh=false}={}){
+  const nowMs=Date.now();
+  if(!fresh&&publicRosterCache.expiresAt>nowMs)return publicRosterCache.value;
+  if(!fresh&&publicRosterCache.inFlight)return publicRosterCache.inFlight;
+  const load=fetchPublicMembersFromDiscord().then(value=>{
+    publicRosterCache={value,expiresAt:Date.now()+PUBLIC_ROSTER_CACHE_MS,inFlight:null};
+    return value;
+  }).catch(error=>{
+    publicRosterCache.inFlight=null;
+    throw error;
+  });
+  publicRosterCache.inFlight=load;
+  return load;
 }
 
 function publicCleanGallery(db){
@@ -2790,10 +2813,12 @@ app.get("/api/public-dashboard", async (req,res)=>{
   try{
     res.set("Cache-Control","no-store, no-cache, must-revalidate, private");
     const db=readDb();
+    const membersBefore=JSON.stringify(db.members||[]);
     const discordMembers=await getPublicMembersFromDiscord();
     const dbMembersChanged=[];
     for(const source of discordMembers){const saved=upsertCentralMember(db,source);saved.roles=source.roles||[];dbMembersChanged.push(saved);}
-    if(dbMembersChanged.length){backfillCentralMemberRelations(db);await writeDbAsync(db);}
+    const relationsChanged=backfillCentralMemberRelations(db);
+    if(relationsChanged||JSON.stringify(db.members||[])!==membersBefore)await writeDbAsync(db);
     const members=dbMembersChanged.map(publicCentralMember);
     const cars=publicCleanCars(db);
     const gallery=publicCleanGallery(db);
@@ -2813,13 +2838,13 @@ app.get("/api/public-dashboard", async (req,res)=>{
 
 
 app.get("/api/members-public", async (req,res)=>{
-  try{ const discordMembers=await getPublicMembersFromDiscord(); const db=readDb(); const saved=discordMembers.map(m=>{const x=upsertCentralMember(db,m);x.roles=m.roles||[];return x;}); if(saved.length){backfillCentralMemberRelations(db);await writeDbAsync(db);} const members=saved.map(publicCentralMember); const onlineCount=discordMembers.filter(m=>m.online||m.isOnline||/^(online|idle|dnd)$/i.test(String(m.status||m.presence||""))).length; res.json({ok:true,count:members.length,onlineCount,members}); }
+  try{ const discordMembers=await getPublicMembersFromDiscord(); const db=readDb(); const membersBefore=JSON.stringify(db.members||[]); const saved=discordMembers.map(m=>{const x=upsertCentralMember(db,m);x.roles=m.roles||[];return x;}); const relationsChanged=backfillCentralMemberRelations(db); if(relationsChanged||JSON.stringify(db.members||[])!==membersBefore)await writeDbAsync(db); const members=saved.map(publicCentralMember); const onlineCount=discordMembers.filter(m=>m.online||m.isOnline||/^(online|idle|dnd)$/i.test(String(m.status||m.presence||""))).length; res.json({ok:true,count:members.length,onlineCount,members}); }
   catch(e){ console.error("members public error",e); res.status(500).json({ok:false,error:"members_public_failed",message:e.message}); }
 });
 app.get("/api/members", protect, async (req,res)=>{
   try{
     const source = await getGuildMembersSimple();
-    const db=readDb(); const saved=source.map(m=>{const x=upsertCentralMember(db,m);x.roles=m.roles||[];return x;}); if(saved.length){backfillCentralMemberRelations(db);await writeDbAsync(db);}
+    const db=readDb(); const membersBefore=JSON.stringify(db.members||[]); const saved=source.map(m=>{const x=upsertCentralMember(db,m);x.roles=m.roles||[];return x;}); const relationsChanged=backfillCentralMemberRelations(db); if(relationsChanged||JSON.stringify(db.members||[])!==membersBefore)await writeDbAsync(db);
     const members = saved.map(publicCentralMember);
     // Public registry: no Discord IDs are returned, only nickname and roles.
     res.json({ok:true,members});
@@ -3624,8 +3649,7 @@ async function registerCommands(){ if(!client.user) return; const commands=[new 
 app.get("/api/salary/archive/latest", protect, async (req,res)=>{
   const member = await requireFamilyRole(req, res); if(!member) return;
   const db = readDb();
-  cleanupOldSalaryArchive(db);
-  writeDb(db);
+  if(cleanupOldSalaryArchive(db))writeDb(db);
   const archive = Array.isArray(db.farmReportsArchive) ? db.farmReportsArchive : [];
   res.json({ok:true,latest:archive[0] || null,archiveCount:archive.length});
 });
@@ -3692,7 +3716,15 @@ async function sendQueueItem(item){
 async function processDiscordQueue(limit=20){
   const db=readDb();
   db.discordQueue=Array.isArray(db.discordQueue)?db.discordQueue:[];
-  const items=db.discordQueue.filter(x=>x.status!=="sent").slice(0,limit);
+  const nowMs=Date.now();
+  const items=db.discordQueue.filter(x=>
+    x.status!=="sent"&&x.status!=="dead"&&
+    Number(x.attempts||0)<5&&
+    (!x.nextAttemptAt||Date.parse(x.nextAttemptAt)<=nowMs)
+  ).slice(0,limit);
+  // This poll runs every minute. Returning here is the critical bandwidth fix:
+  // an empty queue must never upload the full DB and member roster to Supabase.
+  if(!items.length)return {processed:0,sent:0};
   let sent=0;
   for(const item of items){
     try{
@@ -3705,6 +3737,13 @@ async function processDiscordQueue(limit=20){
       sent++;
     }catch(e){
       item.status="failed"; item.lastError=e?.message||String(e); item.updatedAt=now();
+      if(Number(item.attempts||0)>=5){
+        item.status="dead";
+        item.nextAttemptAt="";
+      }else{
+        const delay=Math.min(60*60*1000,Math.pow(2,Number(item.attempts||1))*60*1000);
+        item.nextAttemptAt=new Date(Date.now()+delay).toISOString();
+      }
       if(item.type === "farm_report") setDeliveryStatus(db, "farmReports", item.sourceId, "failed", item.id, item.lastError);
       if(item.type === "capt_signup") setDeliveryStatus(db, "capts", item.sourceId, "failed", item.id, item.lastError);
     }
@@ -3758,7 +3797,7 @@ async function log(message, data = {}){
 
 
 
-async function getGuildMembersSimple(){
+async function fetchGuildMembersSimple(){
   const guild = await client.guilds.fetch(CONFIG.guildId);
   await guild.members.fetch();
   const members = [];
@@ -3786,6 +3825,22 @@ async function getGuildMembersSimple(){
     });
   });
   return members.sort((a,b)=>String(a.nickname).localeCompare(String(b.nickname)));
+}
+
+let guildMembersSimpleCache={value:[],expiresAt:0,inFlight:null};
+async function getGuildMembersSimple({fresh=false}={}){
+  const nowMs=Date.now();
+  if(!fresh&&guildMembersSimpleCache.expiresAt>nowMs)return guildMembersSimpleCache.value;
+  if(!fresh&&guildMembersSimpleCache.inFlight)return guildMembersSimpleCache.inFlight;
+  const load=fetchGuildMembersSimple().then(value=>{
+    guildMembersSimpleCache={value,expiresAt:Date.now()+PUBLIC_ROSTER_CACHE_MS,inFlight:null};
+    return value;
+  }).catch(error=>{
+    guildMembersSimpleCache.inFlight=null;
+    throw error;
+  });
+  guildMembersSimpleCache.inFlight=load;
+  return load;
 }
 
 
@@ -3971,7 +4026,7 @@ app.post("/api/discord-queue/:id/retry", protect, async (req,res)=>{
     if(!canModerateFarmReports(member)&&!canModerateWarningsAndFines(member)&&!canManageCaptLists(member)) return res.status(403).json({ok:false,error:"no_permission"});
     const db=readDb(); const item=(db.discordQueue||[]).find(x=>x.id===req.params.id);
     if(!item) return res.status(404).json({ok:false,error:"queue_not_found"});
-    item.status="failed"; writeDb(db);
+    item.status="failed"; item.attempts=0; item.nextAttemptAt=""; writeDb(db);
     const result=await processDiscordQueue(20);
     securityLog("Повтор Discord-відправки", req.user?.id||member.id, {queueId:item.id,result});
     res.json({ok:true,result});
@@ -3985,6 +4040,13 @@ app.post("/api/discord-queue/retry-all", protect, async (req,res)=>{
   /* FORBES_CAPT_ALL_PATCH */
   if(member && !canCaptAll(member, req)) return denyPerm(res,"Недостатньо прав для каптів/листів.");
     if(!canModerateFarmReports(member)&&!canModerateWarningsAndFines(member)&&!canManageCaptLists(member)) return res.status(403).json({ok:false,error:"no_permission"});
+    const db=readDb();
+    let reset=0;
+    for(const item of (db.discordQueue||[])){
+      if(item.status==="sent")continue;
+      item.status="failed"; item.attempts=0; item.nextAttemptAt=""; reset++;
+    }
+    if(reset)writeDb(db);
     const result=await processDiscordQueue(50);
     securityLog("Повтор всієї Discord-черги", req.user?.id||member.id, result);
     res.json({ok:true,result});
@@ -4056,8 +4118,7 @@ app.get("/api/logs", protect, async (req,res)=>{
 app.get("/api/salary/archive", protect, async (req,res)=>{
   const member = await requireFamilyRole(req, res); if(!member) return;
   const db=readDb();
-  cleanupOldSalaryArchive(db);
-  writeDb(db);
+  if(cleanupOldSalaryArchive(db))writeDb(db);
   res.json({ok:true,archive:Array.isArray(db.farmReportsArchive)?db.farmReportsArchive:[]});
 });
 
@@ -4182,6 +4243,24 @@ app.get("/api/system/status", protect, async (req,res)=>{
   }
 });
 
+app.get("/api/system/network-metrics", protect, async (req,res)=>{
+  const member=await requireFamilyRole(req,res); if(!member)return;
+  const db=readDb();
+  const queue=Array.isArray(db.discordQueue)?db.discordQueue:[];
+  const storage=getStorageNetworkMetrics();
+  res.json({
+    ok:true,
+    storage:{...storage,estimatedRequestMB:Number((Number(storage.estimatedRequestBytes||0)/1024/1024).toFixed(3))},
+    discordQueue:{
+      total:queue.length,
+      pending:queue.filter(x=>x.status!=="sent"&&x.status!=="dead").length,
+      dead:queue.filter(x=>x.status==="dead").length
+    },
+    rosterCacheSeconds:Math.round(PUBLIC_ROSTER_CACHE_MS/1000),
+    generatedAt:new Date().toISOString()
+  });
+});
+
 client.once("ready", async()=>{
   console.log(`✅ Logged in as ${client.user.tag}`);
   await registerCommands().catch(console.error);
@@ -4205,6 +4284,7 @@ client.once("ready", async()=>{
 
 function cleanupOldSalaryArchive(db){
   db.farmReportsArchive = Array.isArray(db.farmReportsArchive) ? db.farmReportsArchive : [];
+  const before=db.farmReportsArchive.length;
   const maxAgeMs = 14 * 24 * 60 * 60 * 1000;
   const nowMs = Date.now();
 
@@ -4213,6 +4293,7 @@ function cleanupOldSalaryArchive(db){
     if(!t) return true;
     return nowMs - t <= maxAgeMs;
   });
+  return db.farmReportsArchive.length!==before;
 }
 
 
@@ -5148,6 +5229,8 @@ app.get("/api/members-autofill", async (req,res)=>{
     res.set("Cache-Control","no-store, no-cache, must-revalidate, private");
     const map = new Map();
     const db=readDb();
+    const membersBefore=JSON.stringify(db.members||[]);
+    const applicationsBefore=JSON.stringify((db.applications||[]).map(x=>[x.id,x.memberId||""]));
 
     // 1) Discord members
     let activeDiscordIds=new Set();
@@ -5165,10 +5248,6 @@ app.get("/api/members-autofill", async (req,res)=>{
       // the central member record. Merge those records only for people who are
       // still present in Discord, so an application can immediately become an
       // autocomplete option without resurrecting former members.
-      const guildId=CONFIG.guildId||process.env.GUILD_ID||process.env.DISCORD_GUILD_ID||CONFIG.serverId;
-      const guild=guildId?await client.guilds.fetch(guildId).catch(()=>null):client.guilds.cache.first();
-      const fetched=guild?await guild.members.fetch().catch(()=>null):null;
-      if(fetched)activeDiscordIds=new Set(Array.from(fetched.values()).filter(m=>!m.user?.bot).map(m=>String(m.id)));
       for(const central of ensureCentralMembers(db)){
         const discordId=normalizeDiscordUserId(central.discordUserId||central.discord_user_id);
         if(!discordId||!activeDiscordIds.has(discordId))continue;
@@ -5195,8 +5274,10 @@ app.get("/api/members-autofill", async (req,res)=>{
 
     // Historical DB records are intentionally not merged here. Autocomplete is
     // an active roster and must not resurrect members removed from Discord.
-    backfillCentralMemberRelations(db);
-    await writeDbAsync(db);
+    const relationsChanged=backfillCentralMemberRelations(db);
+    const membersChanged=JSON.stringify(db.members||[])!==membersBefore;
+    const applicationsChanged=JSON.stringify((db.applications||[]).map(x=>[x.id,x.memberId||""]))!==applicationsBefore;
+    if(relationsChanged||membersChanged||applicationsChanged)await writeDbAsync(db);
     const members = Array.from(new Set(Array.from(map.values())))
       .filter(x=>x.nick && x.nick !== "-")
       .sort((a,b)=>String(a.nick).localeCompare(String(b.nick),"uk"));

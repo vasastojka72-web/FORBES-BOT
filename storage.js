@@ -71,7 +71,7 @@ function stripHeavyData(db){
     copy.cars = Array.isArray(copy.cars) ? copy.cars.map(stripObj) : [];
     copy.gallery = Array.isArray(copy.gallery) ? copy.gallery.map(stripObj) : [];
     copy.familyInfo = stripObj(copy.familyInfo || {});
-    copy.discordQueue = Array.isArray(copy.discordQueue) ? copy.discordQueue.map(clean) : [];
+    copy.discordQueue = Array.isArray(copy.discordQueue) ? copy.discordQueue.map(stripObj) : [];
     return copy;
   }catch(e){ return db; }
 }
@@ -128,17 +128,66 @@ function localWrite(data){
 // Якщо Supabase увімкнений, база підтягується в локальний кеш при старті і кожен writeDb пише в Supabase у фоні.
 let memoryDb = localRead();
 let supabaseWriteQueue=Promise.resolve();
+let lastPersistedSnapshot="";
+let lastPersistedMembers="";
+const storageNetworkMetrics={
+  startedAt:new Date().toISOString(),
+  fullDbWrites:0,
+  fullDbWritesSkipped:0,
+  memberBatchWrites:0,
+  memberBatchWritesSkipped:0,
+  estimatedRequestBytes:0,
+  lastDbBytes:0,
+  lastMemberBytes:0,
+  lastWriteAt:""
+};
+
+function jsonBytes(value){
+  return Buffer.byteLength(JSON.stringify(value),"utf8");
+}
+
+function memberSignature(rows){
+  // Supabase's updated_at value is metadata, not member identity. Excluding it
+  // prevents unrelated DB mutations from re-uploading the complete roster.
+  return JSON.stringify(rows.map(({updated_at,...row})=>row));
+}
 
 function queueSupabaseWrite(data){
   if(!supabase)return Promise.resolve({ok:true,mode:"local"});
   const snapshot=normalizeDb(JSON.parse(JSON.stringify(data)));
   const operation=supabaseWriteQueue.then(async()=>{
-    const {error}=await supabase
-      .from("forbes_db")
-      .upsert({id:SUPABASE_DB_KEY,data:snapshot,updated_at:new Date().toISOString()});
-    if(error)throw error;
-    await syncMemberRows(snapshot);
-    return {ok:true,mode:"supabase"};
+    const snapshotSignature=JSON.stringify(snapshot);
+    let dbWritten=false;
+    let membersWritten=false;
+
+    if(snapshotSignature!==lastPersistedSnapshot){
+      const payload={id:SUPABASE_DB_KEY,data:snapshot,updated_at:new Date().toISOString()};
+      const {error}=await supabase.from("forbes_db").upsert(payload);
+      if(error)throw error;
+      lastPersistedSnapshot=snapshotSignature;
+      storageNetworkMetrics.fullDbWrites++;
+      storageNetworkMetrics.lastDbBytes=jsonBytes(payload);
+      storageNetworkMetrics.estimatedRequestBytes+=storageNetworkMetrics.lastDbBytes;
+      storageNetworkMetrics.lastWriteAt=new Date().toISOString();
+      dbWritten=true;
+    }else{
+      storageNetworkMetrics.fullDbWritesSkipped++;
+    }
+
+    const rows=memberRows(snapshot);
+    const signature=memberSignature(rows);
+    if(rows.length&&signature!==lastPersistedMembers){
+      const {error}=await supabase.from("forbes_members").upsert(rows,{onConflict:"member_id"});
+      if(error)throw error;
+      lastPersistedMembers=signature;
+      storageNetworkMetrics.memberBatchWrites++;
+      storageNetworkMetrics.lastMemberBytes=jsonBytes(rows);
+      storageNetworkMetrics.estimatedRequestBytes+=storageNetworkMetrics.lastMemberBytes;
+      membersWritten=true;
+    }else{
+      storageNetworkMetrics.memberBatchWritesSkipped++;
+    }
+    return {ok:true,mode:"supabase",dbWritten,membersWritten};
   });
   supabaseWriteQueue=operation.catch(()=>{});
   return operation;
@@ -218,4 +267,8 @@ export function getDbInfo(){
     supabaseDbKey: SUPABASE_DB_KEY,
     localDbFile: DB_FILE
   };
+}
+
+export function getStorageNetworkMetrics(){
+  return {...storageNetworkMetrics,supabaseConfigured:Boolean(supabase)};
 }
